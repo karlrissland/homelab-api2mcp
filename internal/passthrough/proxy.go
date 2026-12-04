@@ -11,7 +11,7 @@ import (
 	"github.com/karlrissland/homelab-api2mcp/internal/manifest"
 )
 
-// Proxy forwards native MCP HTTP traffic without interpreting protocol bodies.
+// Proxy forwards native MCP HTTP traffic, optionally overlaying local MCP Apps.
 type Proxy struct {
 	transport http.RoundTripper
 	logger    *slog.Logger
@@ -57,6 +57,14 @@ func (p *Proxy) Forward(w http.ResponseWriter, req *http.Request, app manifest.A
 		http.Error(w, "native MCP endpoint configuration is invalid", http.StatusServiceUnavailable)
 		return
 	}
+	var overlay *nativeOverlay
+	if app.MCPApps != nil {
+		overlay = p.prepareOverlay(req, app)
+		if overlay != nil && overlay.invalidID {
+			overlay.rejectRequest(w)
+			return
+		}
+	}
 	proxy := &httputil.ReverseProxy{
 		Transport:     p.transport,
 		FlushInterval: -1,
@@ -84,6 +92,10 @@ func (p *Proxy) Forward(w http.ResponseWriter, req *http.Request, app manifest.A
 			if r.Out.Method != http.MethodGet && r.Out.Method != http.MethodHead && (r.Out.Body == nil || r.Out.Body == http.NoBody) {
 				r.Out.Body = io.NopCloser(strings.NewReader(""))
 			}
+			if overlay != nil {
+				overlay.request = r.Out.Clone(r.Out.Context())
+				overlay.request.Body = nil
+			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
 			if r.Context().Err() != nil {
@@ -92,6 +104,9 @@ func (p *Proxy) Forward(w http.ResponseWriter, req *http.Request, app manifest.A
 			p.logger.Error("native MCP upstream request failed", "app", app.Name, "method", r.Method)
 			http.Error(w, "native MCP upstream request failed", http.StatusBadGateway)
 		},
+	}
+	if overlay != nil {
+		proxy.ModifyResponse = overlay.modifyResponse
 	}
 	proxy.ServeHTTP(w, req)
 }

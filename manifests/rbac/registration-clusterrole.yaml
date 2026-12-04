@@ -1,0 +1,13 @@
+# Bind to the gateway ServiceAccount when installed-registration v1 is enabled.
+# Full-admin management callers may manage registrations in installed namespaces.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mcp2rest-registrations
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "create", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]

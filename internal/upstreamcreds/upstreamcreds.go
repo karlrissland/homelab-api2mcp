@@ -47,6 +47,7 @@ type Cache struct {
 	reloadMu sync.Mutex
 	api      map[string]map[string]string
 	mcp      map[string]map[string]string
+	ready    map[string]string
 }
 
 // New builds a Cache that reads Secrets from the provided namespace
@@ -64,6 +65,7 @@ func New(client kubernetes.Interface, namespace string) (*Cache, error) {
 		namespace: namespace,
 		api:       map[string]map[string]string{},
 		mcp:       map[string]map[string]string{},
+		ready:     map[string]string{},
 	}, nil
 }
 
@@ -74,8 +76,14 @@ func New(client kubernetes.Interface, namespace string) (*Cache, error) {
 func (c *Cache) Reload(ctx context.Context, apps []*manifest.App) error {
 	c.reloadMu.Lock()
 	defer c.reloadMu.Unlock()
+	// A failed refresh must not leave installed generations using uncertain
+	// credentials. Legacy snapshots retain their historical behavior.
+	c.mu.Lock()
+	c.ready = make(map[string]string)
+	c.mu.Unlock()
 	api := make(map[string]map[string]string, len(apps))
 	mcp := make(map[string]map[string]string, len(apps))
+	ready := make(map[string]string)
 
 	for _, app := range apps {
 		if app == nil || app.Name == "" {
@@ -92,6 +100,19 @@ func (c *Cache) Reload(ctx context.Context, apps []*manifest.App) error {
 		if app.IsNativeMCP() && app.UpstreamCredentialEnv != "" && mcpData[app.UpstreamCredentialEnv] == "" {
 			return fmt.Errorf("reload upstream credentials for app %q: credential key %q is missing from Secret %q", app.Name, app.UpstreamCredentialEnv, MCPKeysSecretName(app.Name))
 		}
+		if app.Registration != nil {
+			for _, tool := range app.Tools {
+				key := tool.EffectiveCredentialEnv(*app)
+				data := apiData
+				if tool.Type == manifest.ToolTypePassthrough {
+					data = mcpData
+				}
+				if key != "" && data[key] == "" {
+					return fmt.Errorf("reload upstream credentials for app %q: configured credential is missing", app.Name)
+				}
+			}
+			ready[app.Name] = app.Registration.Generation
+		}
 		api[app.Name] = apiData
 		mcp[app.Name] = mcpData
 	}
@@ -99,9 +120,44 @@ func (c *Cache) Reload(ctx context.Context, apps []*manifest.App) error {
 	c.mu.Lock()
 	c.api = api
 	c.mcp = mcp
+	c.ready = ready
 	c.mu.Unlock()
 
 	return nil
+}
+
+// RegistrationReady reports whether this exact persisted generation was loaded.
+func (c *Cache) RegistrationReady(app manifest.App) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return app.Registration != nil && app.Registration.Generation != "" && c.ready[app.Name] == app.Registration.Generation
+}
+
+// CredentialFor resolves a credential only from the admitted generation.
+func (c *Cache) CredentialFor(app manifest.App, toolType manifest.ToolType, key string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if app.Registration != nil && (app.Registration.Generation == "" || c.ready[app.Name] != app.Registration.Generation) {
+		return ""
+	}
+	if toolType == manifest.ToolTypeRendered {
+		return c.api[app.Name][key]
+	}
+	if toolType == manifest.ToolTypePassthrough {
+		return c.mcp[app.Name][key]
+	}
+	return ""
+}
+
+// Withdraw invalidates installed credentials without depending on a reload.
+func (c *Cache) Withdraw(name, generation string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ready[name] == generation {
+		delete(c.ready, name)
+		delete(c.api, name)
+		delete(c.mcp, name)
+	}
 }
 
 func (c *Cache) readSecret(ctx context.Context, name string) (map[string]string, error) {

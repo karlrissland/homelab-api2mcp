@@ -22,6 +22,8 @@ import (
 const managementPath = "/mcp"
 const metricsPath = "/metrics"
 
+type admittedAppKey struct{}
+
 // NativeProxy forwards authenticated requests to an app's native MCP endpoint.
 type NativeProxy interface {
 	Forward(http.ResponseWriter, *http.Request, manifest.App, string)
@@ -116,6 +118,10 @@ func NewRuntimeHandler(
 }
 
 func (h *runtimeHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if req.URL.EscapedPath() != req.URL.Path {
+		http.NotFound(w, req)
+		return
+	}
 	if req.URL.Path == metricsPath && h.metricsH != nil {
 		h.metricsH.ServeHTTP(w, req)
 		return
@@ -132,6 +138,23 @@ func (h *runtimeHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			http.NotFound(w, req)
 			return
 		}
+		ready := app.Registration == nil
+		if versioned, ok := h.resolver.(interface{ RegistrationReady(manifest.App) bool }); ok && app.Registration != nil {
+			ready = versioned.RegistrationReady(*app)
+		}
+		ctx, finish, err := h.admin.Admissions().Begin(req.Context(), *app, ready)
+		if err != nil {
+			http.Error(w, "registration generation unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		defer finish()
+		req = req.WithContext(context.WithValue(ctx, admittedAppKey{}, app))
+		if app.MCPApps != nil && !app.IsNativeMCP() {
+			if err := guardMappedAppsRequest(req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
 		if app.IsNativeMCP() {
 			record, authenticated := h.lookupKey(bearerToken(req))
 			if !authenticated || !record.Tier.Valid() {
@@ -141,7 +164,11 @@ func (h *runtimeHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			}
 			var credential string
 			if h.resolver != nil && app.UpstreamCredentialEnv != "" {
-				credential = h.resolver.Credential(manifest.ToolTypePassthrough, app.Name, app.UpstreamCredentialEnv)
+				if versioned, ok := h.resolver.(pipeline.GenerationCredentialResolver); ok && app.Registration != nil {
+					credential = versioned.CredentialFor(*app, manifest.ToolTypePassthrough, app.UpstreamCredentialEnv)
+				} else if app.Registration == nil {
+					credential = h.resolver.Credential(manifest.ToolTypePassthrough, app.Name, app.UpstreamCredentialEnv)
+				}
 			}
 			h.proxy.Forward(w, req, *app, credential)
 			return
@@ -160,7 +187,8 @@ const managementInstructions = `You are connected to mcp2rest's MANAGEMENT endpo
 mcp2rest is a shared REST/MCP gateway for homelab apps. This endpoint only
 exposes mcp2rest's own control-plane tools (register_app, deregister_app,
 list_apps, get_manifest, create_key, list_keys, get_key, revoke_key,
-rotate_key, reload_cache, human_key_capabilities, put_human, get_human,
+rotate_key, reload_cache, registration_capabilities, registration_status,
+human_key_capabilities, put_human, get_human,
 create_human_key, get_human_key) plus the built-in Skill documentation tools
 (list_skills, get_skill, create_skill, update_skill, delete_skill).
 These tools do NOT call a registered app's actual API.
@@ -170,7 +198,7 @@ list_apps and get_manifest. Skill reads accept any valid user/admin key;
 Skill writes require admin. These tools are listed even when a caller
 cannot use them: discovery is not authorization. There is no separate
 proxy-admin scope, and gateway keys are not restricted to individual apps.
-Human management requires a real stored admin key, not the debugging auth
+Human and installed registration management require a real stored admin key, not the debugging auth
 bypass. Human identity/eligibility is explicitly attested by hlctl; lookup
 never issues credentials. Detect the version with human_key_capabilities.
 
@@ -231,8 +259,10 @@ Rendered results are text; upstream HTTP 400+ sets isError. Rendered tools
 may declare responseSchema to validate the upstream JSON before projection;
 invalid JSON/schema mismatches and HTTP 400+ then return safe error text
 without rendering the response template. Declared MCP
-passthrough flattens upstream content to text and does not preserve its
-isError flag, so inspect content as well as errors before assuming success.
+passthrough on legacy registrations flattens upstream content to text and
+does not preserve its isError flag, so inspect content as well as errors
+before assuming success. Installed registration-v1 preserves complete
+upstream MCP content, structuredContent, metadata and isError.
 The optional __mcp2rest_caller_username argument is caller-supplied, not
 verified end-user identity; it must be permitted by the tool schema and
 is stripped before template/relay arguments are passed upstream.
@@ -258,7 +288,10 @@ func (h *runtimeHandler) serverForRequest(req *http.Request) *mcp.Server {
 		return server
 	}
 
-	app, ok := h.table.Get(rt.appName)
+	app, ok := req.Context().Value(admittedAppKey{}).(*manifest.App)
+	if !ok {
+		app, ok = h.table.Get(rt.appName)
+	}
 	if !ok {
 		return mcp.NewServer(Info, nil)
 	}
@@ -266,6 +299,7 @@ func (h *runtimeHandler) serverForRequest(req *http.Request) *mcp.Server {
 	h.skills.RegisterReadTools(server, apiKey, app.Name)
 	server.AddReceivingMiddleware(appToolListFilter(*app, apiKey, h.lookupKey))
 	h.registerAppTools(server, *app, apiKey)
+	h.registerAppResources(server, *app, apiKey)
 	return server
 }
 
@@ -276,11 +310,21 @@ func (h *runtimeHandler) registerAppTools(server *mcp.Server, app manifest.App, 
 	// appToolListFilter to hide unauthorized app tools from lower-tier callers.
 	for _, tool := range app.Tools {
 		tool := tool
-		mcp.AddTool(server, &mcp.Tool{
+		descriptor := &mcp.Tool{
 			Name:        tool.Name,
 			Description: tool.Description,
 			InputSchema: schemaOrEmptyObject(tool.InputSchema),
-		}, func(ctx context.Context, _ *mcp.CallToolRequest, args map[string]any) (*mcp.CallToolResult, any, error) {
+		}
+		if app.MCPApps != nil {
+			for _, resource := range app.MCPApps.Resources {
+				for _, name := range resource.Tools {
+					if name == tool.Name {
+						descriptor.Meta = mcp.Meta{"ui": map[string]any{"resourceUri": resource.URI}}
+					}
+				}
+			}
+		}
+		mcp.AddTool(server, descriptor, func(ctx context.Context, _ *mcp.CallToolRequest, args map[string]any) (*mcp.CallToolResult, any, error) {
 			callerUsername, toolArgs, err := extractCallerUsername(args)
 			if err != nil {
 				return nil, nil, fmt.Errorf("tool %q: resolve caller username: %w", tool.Name, err)
@@ -295,6 +339,9 @@ func (h *runtimeHandler) registerAppTools(server *mcp.Server, app manifest.App, 
 			stages := pipeline.RuntimeStages(h.lookupKey, h.renderer, h.relay, h.resolver, h.metrics, h.logger)
 			if err := pipeline.NewExecutor(stages...).Run(ctx, call); err != nil {
 				return nil, nil, err
+			}
+			if call.MCPResult != nil {
+				return call.MCPResult, nil, nil
 			}
 			return &mcp.CallToolResult{
 				IsError: call.RenderResult.IsError,

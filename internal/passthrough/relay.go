@@ -70,18 +70,32 @@ func (t *bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 // fixed `Authorization: Bearer <credential>` header on every request made
 // over the upstream connection (the v1 passthrough auth convention).
 func (r *Relay) Call(ctx context.Context, app manifest.App, tool manifest.Tool, args map[string]any, credential string) (content string, err error) {
+	result, err := r.CallResult(ctx, app, tool, args, credential)
+	if err != nil {
+		return "", err
+	}
+	content, err = flattenResultContent(result)
+	if err != nil {
+		return "", fmt.Errorf("passthrough relay: flatten upstream result for tool %q on app %q: %w", tool.Name, app.Name, err)
+	}
+	return content, nil
+}
+
+// CallResult relays a tool call without flattening its content, structured
+// content, error flag, or metadata. Session close failures invalidate the result.
+func (r *Relay) CallResult(ctx context.Context, app manifest.App, tool manifest.Tool, args map[string]any, credential string) (result *mcp.CallToolResult, err error) {
 	if r == nil {
-		return "", fmt.Errorf("passthrough relay: relay is required")
+		return nil, fmt.Errorf("passthrough relay: relay is required")
 	}
 	upstreamURL := tool.EffectiveUpstreamMCPURL(app)
 	if upstreamURL == "" {
-		return "", fmt.Errorf("passthrough relay: app %q tool %q has no upstreamMCPURL", app.Name, tool.Name)
+		return nil, fmt.Errorf("passthrough relay: app %q tool %q has no upstreamMCPURL", app.Name, tool.Name)
 	}
 	if tool.Type != manifest.ToolTypePassthrough {
-		return "", fmt.Errorf("passthrough relay: tool %q has unsupported type %q", tool.Name, tool.Type)
+		return nil, fmt.Errorf("passthrough relay: tool %q has unsupported type %q", tool.Name, tool.Type)
 	}
 	if tool.UpstreamToolName == "" {
-		return "", fmt.Errorf("passthrough relay: tool %q has no upstreamToolName", tool.Name)
+		return nil, fmt.Errorf("passthrough relay: tool %q has no upstreamToolName", tool.Name)
 	}
 
 	client := mcp.NewClient(relayImplementation, nil)
@@ -91,7 +105,7 @@ func (r *Relay) Call(ctx context.Context, app manifest.App, tool manifest.Tool, 
 		DisableStandaloneSSE: true,
 	}, nil)
 	if err != nil {
-		return "", fmt.Errorf("passthrough relay: connect to upstream MCP server %q for app %q: %w", upstreamURL, app.Name, err)
+		return nil, fmt.Errorf("passthrough relay: connect to upstream MCP server %q for app %q: %w", upstreamURL, app.Name, err)
 	}
 
 	defer func() {
@@ -100,27 +114,22 @@ func (r *Relay) Call(ctx context.Context, app manifest.App, tool manifest.Tool, 
 			closeErr = fmt.Errorf("passthrough relay: close upstream MCP session for app %q: %w", app.Name, closeErr)
 			if err == nil {
 				err = closeErr
-				content = ""
+				result = nil
 				return
 			}
 			err = errors.Join(err, closeErr)
 		}
 	}()
 
-	result, err := session.CallTool(ctx, &mcp.CallToolParams{
+	result, err = session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      tool.UpstreamToolName,
 		Arguments: args,
 	})
 	if err != nil {
-		return "", fmt.Errorf("passthrough relay: call upstream tool %q for manifest tool %q on app %q: %w", tool.UpstreamToolName, tool.Name, app.Name, err)
+		return nil, fmt.Errorf("passthrough relay: call upstream tool %q for manifest tool %q on app %q: %w", tool.UpstreamToolName, tool.Name, app.Name, err)
 	}
 
-	content, err = flattenResultContent(result)
-	if err != nil {
-		return "", fmt.Errorf("passthrough relay: flatten upstream result for tool %q on app %q: %w", tool.Name, app.Name, err)
-	}
-
-	return content, nil
+	return result, nil
 }
 
 func flattenResultContent(result *mcp.CallToolResult) (string, error) {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/karlrissland/homelab-api2mcp/internal/manifest"
 	"github.com/karlrissland/homelab-api2mcp/internal/render"
 )
@@ -16,6 +18,16 @@ type ToolRenderer interface {
 // PassthroughRelay calls a passthrough tool on an upstream MCP server.
 type PassthroughRelay interface {
 	Call(ctx context.Context, app manifest.App, tool manifest.Tool, args map[string]any, credential string) (string, error)
+}
+
+// PassthroughResultRelay preserves the full upstream MCP result envelope.
+type PassthroughResultRelay interface {
+	CallResult(context.Context, manifest.App, manifest.Tool, map[string]any, string) (*mcp.CallToolResult, error)
+}
+
+// GenerationCredentialResolver binds lookup to an exact persisted generation.
+type GenerationCredentialResolver interface {
+	CredentialFor(manifest.App, manifest.ToolType, string) string
 }
 
 // CredentialResolver resolves the upstream credential value for one tool
@@ -35,10 +47,16 @@ func NewRenderRequestStage(resolver CredentialResolver) Stage {
 			return ErrToolNotFound
 		}
 		var credential string
+		key := call.Tool.EffectiveCredentialEnv(call.App)
 		if resolver != nil {
-			if key := call.Tool.EffectiveCredentialEnv(call.App); key != "" {
+			if versioned, ok := resolver.(GenerationCredentialResolver); ok && call.App.Registration != nil {
+				credential = versioned.CredentialFor(call.App, call.Tool.Type, key)
+			} else if key != "" && call.App.Registration == nil {
 				credential = resolver.Credential(call.Tool.Type, call.App.Name, key)
 			}
+		}
+		if call.App.Registration != nil && key != "" && credential == "" {
+			return fmt.Errorf("configured upstream credential unavailable")
 		}
 		call.RenderContext = render.Context{
 			Args: call.Args,
@@ -71,6 +89,22 @@ func NewUpstreamCallStage(renderer ToolRenderer, relay PassthroughRelay) Stage {
 		case manifest.ToolTypePassthrough:
 			if relay == nil {
 				return fmt.Errorf("%w: tool %q on app %q", ErrPassthroughNotSupported, call.Tool.Name, call.App.Name)
+			}
+			if call.App.Registration != nil {
+				full, ok := relay.(PassthroughResultRelay)
+				if !ok {
+					return fmt.Errorf("full MCP result relay unavailable")
+				}
+				result, err := full.CallResult(ctx, call.App, call.Tool, call.Args, call.RenderContext.Credential)
+				if err != nil {
+					return err
+				}
+				if result == nil {
+					return fmt.Errorf("upstream returned no MCP result")
+				}
+				call.MCPResult = result
+				call.RenderResult.IsError = result.IsError
+				return nil
 			}
 			content, err := relay.Call(ctx, call.App, call.Tool, call.Args, call.RenderContext.Credential)
 			if err != nil {

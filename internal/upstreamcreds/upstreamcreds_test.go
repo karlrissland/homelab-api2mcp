@@ -142,6 +142,7 @@ func TestReloadDropsDeregisteredApps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
+
 	if err := cache.Reload(context.Background(), []*manifest.App{{Name: "gitea"}}); err != nil {
 		t.Fatalf("Reload() error = %v", err)
 	}
@@ -154,5 +155,41 @@ func TestReloadDropsDeregisteredApps(t *testing.T) {
 	}
 	if got := cache.Credential(manifest.ToolTypeRendered, "gitea", "read-token"); got != "" {
 		t.Errorf("Credential() after deregister = %q, want empty (dropped from cache)", got)
+	}
+}
+
+func TestInstalledCredentialsAreGenerationBoundAndWithdrawOnFailedReload(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "installed-mcp-keys", Namespace: "mcp2rest"},
+		Data:       map[string][]byte{"token": []byte("first")},
+	})
+	cache, err := New(client, "mcp2rest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := manifest.App{Name: "installed", Mode: "mapped", UpstreamCredentialEnv: "token",
+		Registration: &manifest.RegistrationIdentity{Generation: "one"},
+		Tools:        []manifest.Tool{{Name: "read", Type: manifest.ToolTypePassthrough}},
+	}
+	if err := cache.Reload(ctx, []*manifest.App{&app}); err != nil {
+		t.Fatal(err)
+	}
+	if !cache.RegistrationReady(app) || cache.CredentialFor(app, manifest.ToolTypePassthrough, "token") != "first" {
+		t.Fatal("configured generation was not loaded")
+	}
+	newApp := app
+	newApp.Registration = &manifest.RegistrationIdentity{Generation: "two"}
+	if cache.RegistrationReady(newApp) || cache.CredentialFor(newApp, manifest.ToolTypePassthrough, "token") != "" {
+		t.Fatal("new generation borrowed old credentials")
+	}
+	if err := client.CoreV1().Secrets("mcp2rest").Delete(ctx, "installed-mcp-keys", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Reload(ctx, []*manifest.App{&newApp}); err == nil {
+		t.Fatal("missing configured mapped credentials accepted")
+	}
+	if cache.RegistrationReady(app) || cache.CredentialFor(app, manifest.ToolTypePassthrough, "token") != "" {
+		t.Fatal("failed refresh left old installed credentials usable")
 	}
 }

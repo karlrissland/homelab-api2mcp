@@ -263,6 +263,18 @@ type App struct {
 	// Name is the app-instance identifier used in the proxy path
 	// (/{app-instance}/mcp) and as the routing-table key.
 	Name string `json:"name"`
+	// Mode explicitly selects native or mapped execution; empty preserves legacy inference.
+	Mode string `json:"mode,omitempty"`
+	// Registration is the installed registration's authoritative runtime identity.
+	Registration *RegistrationIdentity `json:"-"`
+	// MCPApps optionally publishes bounded HTML resources for app tools.
+	MCPApps *MCPApps `json:"mcpApps,omitempty"`
+	// Assets contains resource bodies stored separately from the manifest.
+	Assets map[string]string `json:"-"`
+	// Diagnostics records safe optional-overlay validation failures.
+	Diagnostics []string `json:"-"`
+	// UIDiagnostics records per-resource optional-overlay failures for runtime status.
+	UIDiagnostics []MCPAppDiagnostic `json:"-"`
 	// Namespace is the Kubernetes namespace owning the source ConfigMap.
 	Namespace string `json:"namespace"`
 	// Tools is the set of locally defined tools. Omit it to proxy the
@@ -311,6 +323,19 @@ func (a App) Validate() error {
 	if a.Name == "" {
 		return fmt.Errorf("app: name is required")
 	}
+	switch a.Mode {
+	case "":
+	case "native":
+		if len(a.Tools) != 0 || a.UpstreamMCPURL == "" {
+			return fmt.Errorf("app %q: native mode requires upstreamMCPURL and no tools", a.Name)
+		}
+	case "mapped":
+		if len(a.Tools) == 0 {
+			return fmt.Errorf("app %q: mapped mode requires tools", a.Name)
+		}
+	default:
+		return fmt.Errorf("app %q: mode must be native or mapped", a.Name)
+	}
 	if a.IsNativeMCP() {
 		upstream, err := url.Parse(a.UpstreamMCPURL)
 		if err != nil || upstream.Hostname() == "" || (upstream.Scheme != "http" && upstream.Scheme != "https") || upstream.User != nil || upstream.Fragment != "" {
@@ -341,7 +366,7 @@ func (a App) Validate() error {
 // IsNativeMCP reports whether the entire upstream MCP endpoint is proxied.
 // Explicitly declared tools retain the existing rendered/per-tool behavior.
 func (a App) IsNativeMCP() bool {
-	return len(a.Tools) == 0 && a.UpstreamMCPURL != ""
+	return a.Mode != "mapped" && len(a.Tools) == 0 && a.UpstreamMCPURL != ""
 }
 
 // FindTool returns the named tool and true, or a zero Tool and false.

@@ -28,6 +28,8 @@ type CredentialReloader interface {
 // API serves the reserved management tool set.
 type API struct {
 	humanMu         sync.Mutex
+	registrationMu  sync.Mutex
+	admissions      *discovery.Admissions
 	client          kubernetes.Interface
 	table           *discovery.Table
 	store           *keys.Store
@@ -53,18 +55,29 @@ type AuthorizedAgent struct {
 
 // RegisterAppParams declares a management-tool registration call.
 type RegisterAppParams struct {
-	Namespace        string            `json:"namespace" jsonschema:"Namespace owning the app ConfigMap"`
-	ConfigMapName    string            `json:"configMapName,omitempty" jsonschema:"Optional explicit ConfigMap name; defaults to <app>-mcp2rest"`
-	Manifest         manifest.App      `json:"manifest" jsonschema:"Full manifest.App payload to validate and persist"`
-	AuthorizedAgents []AuthorizedAgent `json:"authorizedAgents,omitempty" jsonschema:"Agent instances that must each hold a key matching their own declared tier"`
+	APIVersion       int                         `json:"apiVersion,omitempty"`
+	Owner            *manifest.RegistrationOwner `json:"owner,omitempty"`
+	Expected         *RegistrationExpected       `json:"expected,omitempty"`
+	Assets           map[string]string           `json:"assets,omitempty"`
+	Namespace        string                      `json:"namespace" jsonschema:"Namespace owning the app ConfigMap"`
+	ConfigMapName    string                      `json:"configMapName,omitempty" jsonschema:"Optional explicit ConfigMap name; defaults to <app>-mcp2rest"`
+	Manifest         manifest.App                `json:"manifest" jsonschema:"Full manifest.App payload to validate and persist"`
+	AuthorizedAgents []AuthorizedAgent           `json:"authorizedAgents,omitempty" jsonschema:"Agent instances that must each hold a key matching their own declared tier"`
 }
 
 // RegisterAppResult reports what register_app changed.
 type RegisterAppResult struct {
-	AppName       string      `json:"appName"`
-	Namespace     string      `json:"namespace"`
-	ConfigMapName string      `json:"configMapName"`
-	CreatedKeys   []KeyRecord `json:"createdKeys"`
+	APIVersion      int                         `json:"apiVersion,omitempty"`
+	AppName         string                      `json:"appName,omitempty"`
+	Namespace       string                      `json:"namespace,omitempty"`
+	ConfigMapName   string                      `json:"configMapName,omitempty"`
+	Owner           *manifest.RegistrationOwner `json:"owner,omitempty"`
+	CreatedKeys     []KeyRecord                 `json:"createdKeys,omitempty"`
+	UID             string                      `json:"uid,omitempty"`
+	ResourceVersion string                      `json:"resourceVersion,omitempty"`
+	Generation      string                      `json:"generation,omitempty"`
+	Diagnostics     []string                    `json:"diagnostics,omitempty"`
+	Error           *RegistrationFailure        `json:"error,omitempty"`
 }
 
 // ListAppsResult wraps list_apps' array payload in an object. The MCP
@@ -85,17 +98,27 @@ type ListKeysResult struct {
 
 // DeregisterAppParams removes an app's registration ConfigMap.
 type DeregisterAppParams struct {
-	Namespace     string `json:"namespace" jsonschema:"Namespace owning the app ConfigMap"`
-	AppName       string `json:"appName" jsonschema:"Registered app name"`
-	ConfigMapName string `json:"configMapName,omitempty" jsonschema:"Optional explicit ConfigMap name; defaults to <app>-mcp2rest"`
+	APIVersion          int                         `json:"apiVersion,omitempty"`
+	Owner               *manifest.RegistrationOwner `json:"owner,omitempty"`
+	Expected            *RegistrationExpected       `json:"expected,omitempty"`
+	DrainTimeoutSeconds *int                        `json:"drainTimeoutSeconds,omitempty"`
+	Namespace           string                      `json:"namespace" jsonschema:"Namespace owning the app ConfigMap"`
+	AppName             string                      `json:"appName" jsonschema:"Registered app name"`
+	ConfigMapName       string                      `json:"configMapName,omitempty" jsonschema:"Optional explicit ConfigMap name; defaults to <app>-mcp2rest"`
 }
 
 // DeregisterAppResult reports whether the app ConfigMap existed.
 type DeregisterAppResult struct {
-	AppName       string `json:"appName"`
-	Namespace     string `json:"namespace"`
-	ConfigMapName string `json:"configMapName"`
-	Removed       bool   `json:"removed"`
+	APIVersion    int                         `json:"apiVersion,omitempty"`
+	AppName       string                      `json:"appName,omitempty"`
+	Namespace     string                      `json:"namespace,omitempty"`
+	ConfigMapName string                      `json:"configMapName,omitempty"`
+	Owner         *manifest.RegistrationOwner `json:"owner,omitempty"`
+	Expected      *RegistrationExpected       `json:"expected,omitempty"`
+	Removed       bool                        `json:"removed"`
+	Withdrawn     bool                        `json:"withdrawn"`
+	InFlight      int                         `json:"inFlight"`
+	Error         *RegistrationFailure        `json:"error,omitempty"`
 }
 
 // GetManifestParams fetches one app manifest from discovery.
@@ -197,7 +220,13 @@ func New(client kubernetes.Interface, table *discovery.Table, store *keys.Store,
 	case creds == nil:
 		return nil, fmt.Errorf("new admin api: credential reloader is required")
 	default:
-		return &API{client: client, table: table, store: store, agents: agents, creds: creds}, nil
+		api := &API{client: client, table: table, store: store, agents: agents, creds: creds, admissions: discovery.NewAdmissions()}
+		for _, app := range table.List() {
+			if app.Registration != nil {
+				api.admissions.Observe(app.Name, app.Registration.Generation)
+			}
+		}
+		return api, nil
 	}
 }
 
@@ -214,15 +243,21 @@ func (a *API) SetInternalBaseURL(baseURL string) {
 // RegisterTools adds the reserved management tools to server, authorizing
 // every call with the provided raw API key.
 func (a *API) RegisterTools(server *mcp.Server, apiKey string) {
+	a.registerRegistrationTools(server, apiKey)
 	if a.humans != nil {
 		a.registerHumanTools(server, apiKey)
 	}
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "register_app",
-		Description: "Register or update an app in this mcp2rest gateway by validating its manifest and upserting its discovery ConfigMap. Requires an admin-tier gateway key. Use to publish the app's separate MCP endpoint, not to call its API or connect a harness. Ensures a key for each namespace-qualified authorized agent at that agent's declared tier (default user); authorizedAgents is not an app access allowlist.",
+		Name:         "register_app",
+		OutputSchema: registrationOutputSchema(),
+		Description:  "Register or update an app in this mcp2rest gateway by validating its manifest and upserting its discovery ConfigMap. Requires an admin-tier gateway key. Use to publish the app's separate MCP endpoint, not to call its API or connect a harness. Legacy calls ensure a key for each namespace-qualified authorized agent at that agent's declared tier (default user); authorizedAgents is not an app access allowlist. Installed apiVersion 1 requires a real stored admin, owner and CAS precondition, replaces the whole desired set, and never issues keys.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"apiVersion":    map[string]any{"type": "integer"},
+				"owner":         map[string]any{"type": "object"},
+				"expected":      map[string]any{"type": "object"},
+				"assets":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 				"namespace":     map[string]any{"type": "string"},
 				"configMapName": map[string]any{"type": "string"},
 				"manifest":      map[string]any{"type": "object"},
@@ -240,7 +275,17 @@ func (a *API) RegisterTools(server *mcp.Server, apiKey string) {
 			},
 			"required": []string{"namespace", "manifest"},
 		},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, params RegisterAppParams) (*mcp.CallToolResult, RegisterAppResult, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, params RegisterAppParams) (*mcp.CallToolResult, any, error) {
+		if params.APIVersion != 0 || params.Owner != nil || params.Expected != nil {
+			if err := a.requireRegistrationAdmin(ctx, apiKey); err != nil {
+				return registrationResponse(nil, err)
+			}
+			if err := validateRegistrationInput(req, &params); err != nil {
+				return registrationResponse(nil, err)
+			}
+			result, err := a.RegisterApp(ctx, params)
+			return registrationResponse(result, err)
+		}
 		if err := a.requireAdmin(apiKey); err != nil {
 			return nil, RegisterAppResult{}, err
 		}
@@ -249,9 +294,33 @@ func (a *API) RegisterTools(server *mcp.Server, apiKey string) {
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "deregister_app",
+		Name:         "deregister_app",
+		OutputSchema: registrationOutputSchema(),
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"apiVersion":          map[string]any{"type": "integer"},
+				"namespace":           map[string]any{"type": "string"},
+				"appName":             map[string]any{"type": "string"},
+				"configMapName":       map[string]any{"type": "string"},
+				"owner":               map[string]any{"type": "object"},
+				"expected":            map[string]any{"type": "object"},
+				"drainTimeoutSeconds": map[string]any{"type": "integer", "minimum": 1, "maximum": 30},
+			},
+			"required": []string{"namespace", "appName"},
+		},
 		Description: "Remove one app registration from this mcp2rest gateway by deleting its discovery ConfigMap. Requires an admin-tier gateway key. Use to stop advertising the app's gateway endpoint; this does not uninstall the app or revoke existing gateway keys.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, params DeregisterAppParams) (*mcp.CallToolResult, DeregisterAppResult, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, params DeregisterAppParams) (*mcp.CallToolResult, any, error) {
+		if params.APIVersion != 0 || params.Owner != nil || params.Expected != nil || params.DrainTimeoutSeconds != nil {
+			if err := a.requireRegistrationAdmin(ctx, apiKey); err != nil {
+				return registrationResponse(nil, err)
+			}
+			if err := validateRegistrationInput(req, &params); err != nil {
+				return registrationResponse(nil, err)
+			}
+			result, err := a.DeregisterApp(ctx, params)
+			return registrationResponse(result, err)
+		}
 		if err := a.requireAdmin(apiKey); err != nil {
 			return nil, DeregisterAppResult{}, err
 		}
@@ -368,10 +437,21 @@ func (a *API) RegisterTools(server *mcp.Server, apiKey string) {
 // user when omitted), independent of which tool tiers this app's manifest
 // happens to declare (homelab-api2mcp#4).
 func (a *API) RegisterApp(ctx context.Context, params RegisterAppParams) (RegisterAppResult, error) {
+	a.registrationMu.Lock()
+	defer a.registrationMu.Unlock()
+	if params.APIVersion != 0 {
+		return a.registerInstalledApp(ctx, params)
+	}
+	if params.Owner != nil || params.Expected != nil || params.Manifest.Mode != "" || params.Manifest.MCPApps != nil || len(params.Assets) != 0 {
+		return RegisterAppResult{}, registrationError("unsupported_version")
+	}
 	if strings.TrimSpace(params.Namespace) == "" {
 		return RegisterAppResult{}, fmt.Errorf("register app: namespace is required")
 	}
 	app := params.Manifest
+	if registered, ok := a.table.Get(app.Name); ok && registered.Registration != nil {
+		return RegisterAppResult{}, registrationError("ownership_conflict")
+	}
 	if err := app.Validate(); err != nil {
 		return RegisterAppResult{}, fmt.Errorf("register app: invalid manifest: %w", err)
 	}
@@ -418,6 +498,14 @@ func (a *API) RegisterApp(ctx context.Context, params RegisterAppParams) (Regist
 // DeregisterApp removes one registration ConfigMap. Existing keys are left in
 // place until individually revoked by an admin.
 func (a *API) DeregisterApp(ctx context.Context, params DeregisterAppParams) (DeregisterAppResult, error) {
+	a.registrationMu.Lock()
+	defer a.registrationMu.Unlock()
+	if params.APIVersion != 0 {
+		return a.deregisterInstalledApp(ctx, params)
+	}
+	if params.Owner != nil || params.Expected != nil || params.DrainTimeoutSeconds != nil {
+		return DeregisterAppResult{}, registrationError("unsupported_version")
+	}
 	if strings.TrimSpace(params.Namespace) == "" {
 		return DeregisterAppResult{}, fmt.Errorf("deregister app: namespace is required")
 	}
@@ -430,7 +518,14 @@ func (a *API) DeregisterApp(ctx context.Context, params DeregisterAppParams) (De
 		configMapName = defaultConfigMapName(params.AppName)
 	}
 
-	err := a.client.CoreV1().ConfigMaps(params.Namespace).Delete(ctx, configMapName, metav1.DeleteOptions{})
+	existing, err := a.client.CoreV1().ConfigMaps(params.Namespace).Get(ctx, configMapName, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return DeregisterAppResult{}, err
+	}
+	if err == nil && installedMetadata(existing.Annotations) {
+		return DeregisterAppResult{}, registrationError("ownership_conflict")
+	}
+	err = a.client.CoreV1().ConfigMaps(params.Namespace).Delete(ctx, configMapName, metav1.DeleteOptions{})
 	removed := true
 	if err != nil {
 		if apierrors.IsNotFound(err) {
@@ -485,12 +580,27 @@ func (a *API) GetManifest(_ context.Context, params GetManifestParams) (manifest
 // ReloadCache rebuilds upstream credentials from persisted app registrations,
 // including registrations whose informer events are still pending.
 func (a *API) ReloadCache(ctx context.Context) (ReloadCacheResult, error) {
+	a.registrationMu.Lock()
+	defer a.registrationMu.Unlock()
 	apps, err := a.table.Snapshot(ctx)
 	if err != nil {
+		if creds, ok := a.creds.(registrationCredentials); ok {
+			for _, app := range a.table.List() {
+				if app.Registration != nil {
+					creds.Withdraw(app.Name, app.Registration.Generation)
+				}
+			}
+		}
 		return ReloadCacheResult{}, fmt.Errorf("reload cache: %w", err)
 	}
 	if err := a.creds.Reload(ctx, apps); err != nil {
 		return ReloadCacheResult{}, fmt.Errorf("reload cache: %w", err)
+	}
+	for _, app := range apps {
+		if app.Registration != nil {
+			a.admissions.Observe(app.Name, app.Registration.Generation)
+			a.table.ApplyConfigMap(*app)
+		}
 	}
 	return ReloadCacheResult{Apps: len(apps)}, nil
 }
@@ -610,6 +720,9 @@ func (a *API) upsertConfigMap(ctx context.Context, cm *corev1.ConfigMap) error {
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			return err
+		}
+		if installedMetadata(existing.Annotations) {
+			return registrationError("ownership_conflict")
 		}
 		_, err = configMaps.Create(ctx, cm, metav1.CreateOptions{})
 		return err

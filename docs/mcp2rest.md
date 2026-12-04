@@ -13,6 +13,12 @@ are background, not the wire contract. See the [README](../README.md) for runnin
 the gateway and for durable bootstrap, agent-key storage, recovery, delivery,
 rotation, and revocation operations.
 
+Installed-app callers use the versioned
+[registration-v1 and MCP Apps contract](registration-v1.md) for explicit mode,
+ownership/CAS, generation-bound credentials, full mapped MCP results, observed
+status/withdrawal and catalog-owned UI resources. The unversioned paths below
+retain their legacy behavior unless explicitly stated otherwise.
+
 ## Choose the right endpoint
 
 | HTTP path | Purpose | Authentication boundary |

@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/karlrissland/homelab-api2mcp/internal/manifest"
 	"github.com/karlrissland/homelab-api2mcp/internal/render"
 )
@@ -68,6 +70,7 @@ type CallContext struct {
 	RenderContext render.Context
 	RenderResult  render.Result
 	ResultContent string
+	MCPResult     *mcp.CallToolResult
 
 	finalizers []func(error)
 }

@@ -591,21 +591,23 @@ func assertDescriptionFlow(t *testing.T, client *kubernetesfake.Clientset, manag
 func assertManagementDescriptions(t *testing.T, session *mcp.ClientSession) {
 	t.Helper()
 	want := map[string][]string{
-		"register_app":   {"mcp2rest gateway", "not an app access allowlist", "not to call its API or connect a harness"},
-		"deregister_app": {"mcp2rest gateway", "does not uninstall", "revoke existing gateway keys"},
-		"list_apps":      {"mcp2rest gateway", "does not call app APIs, connect a harness, or return an API key", "Native registrations", "mcpInternalUrl", "mcpEndpointPath"},
-		"get_manifest":   {"mcp2rest gateway", "does not change registration", "Native registrations", "mcpInternalUrl", "mcpEndpointPath"},
-		"create_key":     {"mcp2rest gateway", "not app-scoped or upstream API credentials", "deliver"},
-		"list_keys":      {"mcp2rest gateway", "does not return raw keys"},
-		"get_key":        {"mcp2rest gateway", "protect the returned secret", "does not create or rotate"},
-		"revoke_key":     {"mcp2rest gateway", "supplied agent namespace", "does not revoke server-owned upstream"},
-		"rotate_key":     {"mcp2rest gateway", "manual rotation", "does not rotate server-owned upstream"},
-		"reload_cache":   {"mcp2rest gateway", "does not rotate credentials or return their values"},
-		"list_skills":    {"connected Kubernetes cluster", "all namespaces", "not perform app actions", "every app's Skills and global Skills", "get_skill"},
-		"get_skill":      {"connected Kubernetes cluster", "any namespace", "not perform app actions", "metadata.name, not skillName", "list_skills"},
-		"create_skill":   {"connected Kubernetes cluster", "supplied namespace", "does not register an app"},
-		"update_skill":   {"connected Kubernetes cluster", "labels and entire spec", "not a patch"},
-		"delete_skill":   {"connected Kubernetes cluster", "resource name and namespace", "does not uninstall an app"},
+		"register_app":              {"mcp2rest gateway", "not an app access allowlist", "not to call its API or connect a harness"},
+		"deregister_app":            {"mcp2rest gateway", "does not uninstall", "revoke existing gateway keys"},
+		"list_apps":                 {"mcp2rest gateway", "does not call app APIs, connect a harness, or return an API key", "Native registrations", "mcpInternalUrl", "mcpEndpointPath"},
+		"get_manifest":              {"mcp2rest gateway", "does not change registration", "Native registrations", "mcpInternalUrl", "mcpEndpointPath"},
+		"create_key":                {"mcp2rest gateway", "not app-scoped or upstream API credentials", "deliver"},
+		"list_keys":                 {"mcp2rest gateway", "does not return raw keys"},
+		"get_key":                   {"mcp2rest gateway", "protect the returned secret", "does not create or rotate"},
+		"revoke_key":                {"mcp2rest gateway", "supplied agent namespace", "does not revoke server-owned upstream"},
+		"rotate_key":                {"mcp2rest gateway", "manual rotation", "does not rotate server-owned upstream"},
+		"reload_cache":              {"mcp2rest gateway", "does not rotate credentials or return their values"},
+		"registration_capabilities": {"real stored admin key", "No writes or credential issuance"},
+		"registration_status":       {"owner/generation", "Does not reload or repair"},
+		"list_skills":               {"connected Kubernetes cluster", "all namespaces", "not perform app actions", "every app's Skills and global Skills", "get_skill"},
+		"get_skill":                 {"connected Kubernetes cluster", "any namespace", "not perform app actions", "metadata.name, not skillName", "list_skills"},
+		"create_skill":              {"connected Kubernetes cluster", "supplied namespace", "does not register an app"},
+		"update_skill":              {"connected Kubernetes cluster", "labels and entire spec", "not a patch"},
+		"delete_skill":              {"connected Kubernetes cluster", "resource name and namespace", "does not uninstall an app"},
 	}
 	listed, err := session.ListTools(context.Background(), nil)
 	if err != nil {
