@@ -137,9 +137,11 @@ func TestProxyRejectsMissingOrInvalidCredential(t *testing.T) {
 			var logs bytes.Buffer
 			proxy := NewProxy(nil, slog.New(slog.NewTextHandler(&logs, nil)))
 			rec := httptest.NewRecorder()
-			proxy.Forward(rec, httptest.NewRequest(http.MethodPost, "/native/mcp", nil), manifest.App{
-				Name: "native", UpstreamMCPURL: upstream.URL + "/mcp", UpstreamCredentialEnv: "token",
-			}, credential)
+			app := overlayApp(upstream.URL + "/mcp")
+			app.UpstreamCredentialEnv = "token"
+			proxy.Forward(rec, httptest.NewRequest(http.MethodPost, "/native/mcp", strings.NewReader(
+				`{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"ui://native/view"}}`,
+			)), app, credential)
 			if rec.Code != http.StatusServiceUnavailable || calls.Load() != 0 {
 				t.Fatalf("status=%d, upstream calls=%d", rec.Code, calls.Load())
 			}

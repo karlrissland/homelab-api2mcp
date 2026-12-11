@@ -24,7 +24,7 @@ func TestNativeOverlayCompressedResponses(t *testing.T) {
 	for _, sse := range []bool{false, true} {
 		t.Run(strconv.FormatBool(sse), func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				response := `{"jsonrpc":"2.0","id":17,"error":{"code":-32002,"message":"missing"}}`
+				response := `{"jsonrpc":"2.0","id":17,"result":{"capabilities":{}}}`
 				if sse {
 					w.Header().Set("Content-Type", "text/event-stream")
 					response = "data: " + response + "\n\n"
@@ -41,11 +41,11 @@ func TestNativeOverlayCompressedResponses(t *testing.T) {
 				}
 			}))
 			defer upstream.Close()
-			req := httptest.NewRequest(http.MethodPost, "/native/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":17,"method":"resources/read","params":{"uri":"ui://native/view"}}`))
+			req := httptest.NewRequest(http.MethodPost, "/native/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":17,"method":"initialize","params":{}}`))
 			req.Header.Set("Accept-Encoding", "gzip")
 			rec := httptest.NewRecorder()
 			overlayProxy().Forward(rec, req, overlayApp(upstream.URL), "")
-			if rec.Header().Get("Content-Encoding") != "" || !strings.Contains(rec.Body.String(), "local UI") {
+			if rec.Header().Get("Content-Encoding") != "" || !strings.Contains(rec.Body.String(), `"resources":{}`) {
 				t.Fatalf("compressed response not augmented correctly: %v %q", rec.Header(), rec.Body.String())
 			}
 		})
@@ -134,7 +134,7 @@ func responseData(t *testing.T, data string, sse bool) []byte {
 func TestNativeOverlayJSONAndSSE(t *testing.T) {
 	for _, sse := range []bool{false, true} {
 		for _, id := range []string{`"request"`, "17"} {
-			for _, method := range []string{"initialize", "tools/list", "resources/read"} {
+			for _, method := range []string{"initialize", "tools/list"} {
 				t.Run(method+"/"+id+"/sse="+strconv.FormatBool(sse), func(t *testing.T) {
 					const prefix = ": heartbeat\n\nid: unrelated\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"unrelated\",\"result\":{\"untouched\":true}}\n\n"
 					const suffix = "id: later\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"verbatim\"}}\n\n"
@@ -145,9 +145,6 @@ func TestNativeOverlayJSONAndSSE(t *testing.T) {
 						upstreamResult = `"result":{"capabilities":{"resources":{"subscribe":true,"listChanged":false},"extensions":{"vendor/feature":{"flag":true}},"tools":{"listChanged":true}},"serverInfo":{"name":"upstream","version":"1"},"_meta":{"opaque":[1,2]}}`
 					case "tools/list":
 						upstreamResult = `"result":{"tools":[{"name":"target","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true},"_meta":{"vendor/key":{"x":1},"ui":{"visibility":["model"]}}},{"name":"other","_meta":{"ui":{"resourceUri":"ui://upstream/owned"}}}],"_meta":{"opaque":true}}`
-					case "resources/read":
-						params = `{"uri":"ui://native/view"}`
-						upstreamResult = `"error":{"code":-32002,"message":"not listed, not found","data":{"private":"must not appear"}}`
 					}
 					upstreamMessage := `{"jsonrpc":"2.0","id":` + id + `,` + upstreamResult + `}`
 					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -204,18 +201,6 @@ func TestNativeOverlayJSONAndSSE(t *testing.T) {
 						if tools[1].(map[string]any)["_meta"].(map[string]any)["ui"].(map[string]any)["resourceUri"] != "ui://upstream/owned" {
 							t.Fatal("unmapped upstream UI changed")
 						}
-					case "resources/read":
-						contents := result["contents"].([]any)
-						if len(contents) != 1 {
-							t.Fatalf("contents = %v", contents)
-						}
-						content := contents[0].(map[string]any)
-						if content["uri"] != "ui://native/view" || content["mimeType"] != overlayMIMEType || content["text"] != app.Assets["mcp-app-view.html"] || len(content) != 3 {
-							t.Fatalf("local resource = %v", content)
-						}
-						if strings.Contains(rec.Body.String(), "private") {
-							t.Fatal("upstream error data leaked into local resource")
-						}
 					}
 				})
 			}
@@ -223,20 +208,56 @@ func TestNativeOverlayJSONAndSSE(t *testing.T) {
 	}
 }
 
-func TestNativeOverlayReadOwnershipAndErrors(t *testing.T) {
+func TestNativeOverlayServesLocalResourceWithoutUpstream(t *testing.T) {
+	var calls atomic.Int32
+	proxy := NewProxy(proxyRoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return nil, errors.New("upstream must not be contacted for static HTML")
+	}), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	app := overlayApp("http://unreachable.invalid/mcp")
+	for _, id := range []string{"17", `"request"`} {
+		t.Run(id, func(t *testing.T) {
+			rec := sendOverlay(proxy, app, "resources/read", id, `{"uri":"ui://native/view"}`, "gateway")
+			if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/json" || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("unexpected local response: %d %v", rec.Code, rec.Header())
+			}
+			message := decodeOverlay(t, rec.Body.Bytes())
+			var wantID any
+			if err := json.Unmarshal([]byte(id), &wantID); err != nil {
+				t.Fatal(err)
+			}
+			if message["jsonrpc"] != "2.0" || !reflect.DeepEqual(message["id"], wantID) || message["error"] != nil {
+				t.Fatalf("invalid local response envelope: %v", message)
+			}
+			result := message["result"].(map[string]any)
+			contents := result["contents"].([]any)
+			if len(contents) != 1 {
+				t.Fatalf("contents = %v", contents)
+			}
+			content := contents[0].(map[string]any)
+			if content["uri"] != "ui://native/view" || content["mimeType"] != overlayMIMEType || content["text"] != app.Assets["mcp-app-view.html"] || len(content) != 3 {
+				t.Fatalf("local resource = %v", content)
+			}
+		})
+	}
+	if calls.Load() != 0 {
+		t.Fatal("static resource read contacted upstream")
+	}
+}
+
+func TestNativeOverlayUnownedResourceResponsesStayOpaque(t *testing.T) {
 	for _, tt := range []struct {
 		name, body string
 		status     int
-		local      bool
-		failure    bool
 	}{
-		{"unlisted missing resource", `{"jsonrpc":"2.0","id":17,"error":{"code":-32002,"message":"missing"}}`, 200, true, false},
-		{"upstream lacks resources", `{"jsonrpc":"2.0","id":17,"error":{"code":-32601,"message":"unsupported"}}`, 200, true, false},
-		{"unlisted collision", `{"jsonrpc":"2.0","id":17,"result":{"contents":[{"uri":"ui://native/view","text":"upstream"}]}}`, 200, false, true},
-		{"protocol auth error", `{"jsonrpc":"2.0","id":17,"error":{"code":-32001,"message":"unauthorized","data":{"scope":"private"}}}`, 200, false, false},
-		{"large integer custom error", `{"jsonrpc":"2.0","id":17,"error":{"code":123456789012345678901234567890,"message":""}}`, 200, false, false},
-		{"HTTP auth error", `{"jsonrpc":"2.0","id":17,"error":{"code":-32002,"message":"unauthorized"}}`, 401, false, false},
-		{"wrong response ID", `{"jsonrpc":"2.0","id":"17","error":{"code":-32002,"message":"missing"}}`, 200, false, false},
+		{"missing resource", `{"jsonrpc":"2.0","id":17,"error":{"code":-32002,"message":"missing"}}`, 200},
+		{"upstream lacks resources", `{"jsonrpc":"2.0","id":17,"error":{"code":-32601,"message":"unsupported"}}`, 200},
+		{"upstream resource", `{"jsonrpc":"2.0","id":17,"result":{"contents":[{"uri":"ui://upstream/view","text":"upstream"}]}}`, 200},
+		{"unclassified error", `{"jsonrpc":"2.0","id":17,"error":{"code":0,"message":"unclassified failure"}}`, 200},
+		{"protocol auth error", `{"jsonrpc":"2.0","id":17,"error":{"code":-32001,"message":"unauthorized","data":{"scope":"private"}}}`, 200},
+		{"large integer custom error", `{"jsonrpc":"2.0","id":17,"error":{"code":123456789012345678901234567890,"message":""}}`, 200},
+		{"HTTP auth error", `{"jsonrpc":"2.0","id":17,"error":{"code":-32002,"message":"unauthorized"}}`, 401},
+		{"wrong response ID", `{"jsonrpc":"2.0","id":"17","error":{"code":-32002,"message":"missing"}}`, 200},
 	} {
 		for _, sse := range []bool{false, true} {
 			t.Run(tt.name+"/sse="+strconv.FormatBool(sse), func(t *testing.T) {
@@ -256,14 +277,8 @@ func TestNativeOverlayReadOwnershipAndErrors(t *testing.T) {
 					}
 				}))
 				defer upstream.Close()
-				rec := sendOverlay(overlayProxy(), overlayApp(upstream.URL), "resources/read", "17", `{"uri":"ui://native/view"}`, "key")
-				if tt.local {
-					if !strings.Contains(rec.Body.String(), "local UI") {
-						t.Fatalf("local asset not returned: %s", rec.Body.String())
-					}
-				} else if tt.failure {
-					assertOverlayFailure(t, rec)
-				} else if rec.Body.String() != response || rec.Code != tt.status {
+				rec := sendOverlay(overlayProxy(), overlayApp(upstream.URL), "resources/read", "17", `{"uri":"ui://upstream/view"}`, "key")
+				if rec.Body.String() != response || rec.Code != tt.status {
 					t.Fatalf("upstream response changed: %d %s", rec.Code, rec.Body.String())
 				}
 			})
@@ -286,7 +301,7 @@ func TestNativeOverlayRejectsMalformedCorrelatedEnvelopes(t *testing.T) {
 		{"null error message", `"jsonrpc":"2.0","error":{"code":-32002,"message":null}`},
 		{"null error", `"jsonrpc":"2.0","error":null`},
 	} {
-		for _, method := range []string{"initialize", "tools/list", "resources/read"} {
+		for _, method := range []string{"initialize", "tools/list"} {
 			for _, sse := range []bool{false, true} {
 				t.Run(tt.name+"/"+method+"/sse="+strconv.FormatBool(sse), func(t *testing.T) {
 					const unrelated = "id: unrelated\ndata: {\"id\":\"other\",\"jsonrpc\":\"1.0\",\"result\":{},\"error\":{\"code\":-32002}}\n\n"
@@ -304,9 +319,6 @@ func TestNativeOverlayRejectsMalformedCorrelatedEnvelopes(t *testing.T) {
 					}))
 					defer upstream.Close()
 					params := "{}"
-					if method == "resources/read" {
-						params = `{"uri":"ui://native/view"}`
-					}
 					rec := sendOverlay(overlayProxy(), overlayApp(upstream.URL), method, "17", params, "key")
 					assertOverlayFailure(t, rec)
 					if sse && !strings.HasPrefix(rec.Body.String(), unrelated) {
@@ -333,7 +345,7 @@ func TestNativeOverlayLeavesUnrelatedMalformedEnvelopesOpaque(t *testing.T) {
 				}
 			}))
 			defer upstream.Close()
-			rec := sendOverlay(overlayProxy(), overlayApp(upstream.URL), method, "17", `{"uri":"ui://native/view"}`, "key")
+			rec := sendOverlay(overlayProxy(), overlayApp(upstream.URL), method, "17", `{"uri":"ui://upstream/view"}`, "key")
 			if rec.Body.String() != response {
 				t.Fatalf("opaque/unrelated response changed: %q", rec.Body.String())
 			}
@@ -467,7 +479,7 @@ func TestNativeOverlayAddsResourcesCapabilityWithoutServerUIAdvertisement(t *tes
 }
 
 func TestNativeOverlayMatchesExactRequestIDs(t *testing.T) {
-	for _, method := range []string{"initialize", "tools/list", "resources/read"} {
+	for _, method := range []string{"initialize", "tools/list"} {
 		for _, id := range []string{"9007199254740991", "-0", `"\u0072equest"`} {
 			t.Run(method+"/"+id, func(t *testing.T) {
 				responseID := id
@@ -481,9 +493,6 @@ func TestNativeOverlayMatchesExactRequestIDs(t *testing.T) {
 				switch method {
 				case "tools/list":
 					payload = `"result":{"tools":[{"name":"target"}]}`
-				case "resources/read":
-					payload = `"error":{"code":-32002,"message":"missing"}`
-					params = `{"uri":"ui://native/view"}`
 				}
 				wrong := `event: custom` + "\n" + `data: {"jsonrpc":"2.0","id":` + responseID + `,` + payload + "}\n\n" +
 					`data: {"jsonrpc":"2.0","id":9007199254740990,` + payload + "}\n\n"
@@ -503,8 +512,6 @@ func TestNativeOverlayMatchesExactRequestIDs(t *testing.T) {
 				switch method {
 				case "tools/list":
 					want = `"resourceUri":"ui://native/view"`
-				case "resources/read":
-					want = `"mimeType":"text/html;profile=mcp-app"`
 				}
 				if !strings.Contains(strings.TrimPrefix(rec.Body.String(), wrong+serverRequest), want) {
 					t.Fatalf("matching response not augmented: %q", rec.Body.String())
@@ -661,46 +668,45 @@ func TestNativeOverlayConcurrentSessionsDoNotShareOmissions(t *testing.T) {
 }
 
 func TestNativeOverlayEncodedResourceLimit(t *testing.T) {
-	for _, sse := range []bool{false, true} {
-		for _, oversized := range []bool{false, true} {
-			t.Run("sse="+strconv.FormatBool(sse)+"/oversized="+strconv.FormatBool(oversized), func(t *testing.T) {
-				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					body := `{"jsonrpc":"2.0","id":"request","error":{"code":-32002,"message":"missing"}}`
-					if sse {
-						w.Header().Set("Content-Type", "text/event-stream")
-						body = "id: " + strings.Repeat("x", 400) + "\ndata: " + body + "\n\n"
-					} else {
-						w.Header().Set("Content-Type", "application/json")
-					}
-					if _, err := io.WriteString(w, body); err != nil {
-						t.Error(err)
-					}
-				}))
-				defer upstream.Close()
-				app := overlayApp(upstream.URL)
-				if oversized {
-					// Under the HTML byte limit, over the response limit after JSON escaping.
-					app.Assets["mcp-app-view.html"] = "<!doctype html><html><body>" + strings.Repeat(">", 50000) + "</body></html>"
-				} else {
-					app.Assets["mcp-app-view.html"] = "<!doctype html><html><body>" + strings.Repeat("x", 100000) + "</body></html>"
-				}
-				rec := sendOverlay(overlayProxy(), app, "resources/read", `"request"`, `{"uri":"ui://native/view"}`, "key")
-				if rec.Body.Len() > overlayResponseBytes {
-					t.Fatalf("encoded response exceeds limit: %d", rec.Body.Len())
-				}
-				message := decodeOverlay(t, responseData(t, rec.Body.String(), sse))
-				if oversized && message["error"] == nil {
-					t.Fatal("escaped resource exceeds encoded bound but was served")
-				}
-				if !oversized && message["result"] == nil {
-					t.Fatal("valid resource rejected")
-				}
-			})
-		}
+	for _, tt := range []struct {
+		name   string
+		change func(*manifest.App)
+		valid  bool
+	}{
+		{"valid", func(a *manifest.App) {
+			a.Assets["mcp-app-view.html"] = "<!doctype html><html><body>" + strings.Repeat("x", 100000) + "</body></html>"
+		}, true},
+		{"escaped response overflow", func(a *manifest.App) {
+			a.Assets["mcp-app-view.html"] = "<!doctype html><html><body>" + strings.Repeat(">", 50000) + "</body></html>"
+		}, false},
+		{"missing asset", func(a *manifest.App) { delete(a.Assets, "mcp-app-view.html") }, false},
+		{"duplicate URI", func(a *manifest.App) {
+			a.MCPApps.Resources = append(a.MCPApps.Resources, a.MCPApps.Resources[0])
+		}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			app := overlayApp("http://unreachable.invalid/mcp")
+			tt.change(&app)
+			proxy := NewProxy(proxyRoundTripperFunc(func(*http.Request) (*http.Response, error) {
+				t.Error("local resource reached upstream")
+				return nil, errors.New("unexpected upstream request")
+			}), slog.New(slog.NewTextHandler(io.Discard, nil)))
+			rec := sendOverlay(proxy, app, "resources/read", `"request"`, `{"uri":"ui://native/view"}`, "key")
+			if rec.Body.Len() > overlayResponseBytes {
+				t.Fatalf("encoded response exceeds limit: %d", rec.Body.Len())
+			}
+			if !tt.valid {
+				assertOverlayFailure(t, rec)
+				return
+			}
+			if message := decodeOverlay(t, rec.Body.Bytes()); message["result"] == nil {
+				t.Fatalf("valid resource rejected: %v", message)
+			}
+		})
 	}
 }
 
-func TestNativeOverlayResourceBudgetIncludesEscapedIDAndActualSSEFraming(t *testing.T) {
+func TestNativeOverlayResourceBudgetIncludesEscapedID(t *testing.T) {
 	requestID := `"` + strings.Repeat(`\u0000`, 256) + `"`
 	app := overlayApp("http://native.invalid/mcp")
 	resource := app.MCPApps.Resources[0]
@@ -720,72 +726,17 @@ func TestNativeOverlayResourceBudgetIncludesEscapedIDAndActualSSEFraming(t *test
 	if err := app.ValidateMCPApps(app.Assets); err != nil {
 		t.Fatalf("boundary asset must pass admission before native framing checks: %v", err)
 	}
-	for _, eventIDBytes := range []int{200, 256} {
-		t.Run(strconv.Itoa(eventIDBytes), func(t *testing.T) {
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "text/event-stream")
-				response := "id: " + strings.Repeat("e", eventIDBytes) + "\ndata: " +
-					`{"jsonrpc":"2.0","id":` + requestID + `,"error":{"code":-32002,"message":"missing"}}` + "\n\n"
-				if _, err := io.WriteString(w, response); err != nil {
-					t.Error(err)
-				}
-			}))
-			defer upstream.Close()
-			localApp := app
-			localApp.UpstreamMCPURL = upstream.URL
-			rec := sendOverlay(overlayProxy(), localApp, "resources/read", requestID, `{"uri":"ui://native/view"}`, "key")
-			if rec.Body.Len() > overlayResponseBytes {
-				t.Fatalf("actual escaped ID/framing exceeded resource budget: %d", rec.Body.Len())
-			}
-			var data string
-			for _, line := range strings.Split(rec.Body.String(), "\n") {
-				if strings.HasPrefix(line, "data: ") {
-					data = strings.TrimPrefix(line, "data: ")
-				}
-			}
-			message := decodeOverlay(t, []byte(data))
-			if eventIDBytes == 200 && message["result"] == nil {
-				t.Fatalf("resource that fits actual framing was rejected: %v", message)
-			}
-			if eventIDBytes == 256 && (message["error"] == nil || message["result"] != nil || strings.Contains(data, `"contents"`)) {
-				t.Fatal("resource exceeding actual SSE framing budget was not safely omitted")
-			}
-		})
+	proxy := NewProxy(proxyRoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		t.Error("local resource reached upstream")
+		return nil, errors.New("unexpected upstream request")
+	}), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	rec := sendOverlay(proxy, app, "resources/read", requestID, `{"uri":"ui://native/view"}`, "key")
+	if rec.Body.Len() > overlayResponseBytes {
+		t.Fatalf("escaped ID exceeded resource budget: %d", rec.Body.Len())
 	}
-}
-
-func TestNativeOverlayRejectsOversizedSSEFraming(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		if _, err := io.WriteString(w, "id: "+strings.Repeat("x", overlayResponseBytes)+
-			"\ndata: "+`{"jsonrpc":"2.0","id":17,"error":{"code":-32002,"message":"missing"}}`+"\n\n"); err != nil {
-			t.Error(err)
-		}
-	}))
-	defer upstream.Close()
-	proxy := overlayProxy()
-	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		proxy.Forward(w, r, overlayApp(upstream.URL), "")
-	}))
-	defer gateway.Close()
-	resp, err := gateway.Client().Post(gateway.URL, "application/json", strings.NewReader(
-		`{"jsonrpc":"2.0","id":17,"method":"resources/read","params":{"uri":"ui://native/view"}}`,
-	))
-	if err != nil {
-		// Aborting before any response headers is also a safe failure.
-		if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-			t.Fatal(err)
-		}
-		return
-	}
-	defer func() {
-		if err := resp.Body.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
-	data, readErr := io.ReadAll(resp.Body)
-	if readErr == nil || len(data) != 0 {
-		t.Fatalf("oversized local SSE frame was not aborted: %d bytes, %v", len(data), readErr)
+	message := decodeOverlay(t, rec.Body.Bytes())
+	if message["result"] == nil || message["id"] != strings.Repeat("\x00", 256) {
+		t.Fatalf("boundary resource/ID rejected or changed: %v", message)
 	}
 }
 

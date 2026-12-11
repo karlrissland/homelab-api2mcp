@@ -129,7 +129,6 @@ func overlayEventLines(event []byte) [][]byte {
 type overlayEvent struct {
 	lines     [][]byte
 	data      []byte
-	dataBytes int
 	firstData int
 	eventType string
 }
@@ -158,7 +157,6 @@ func parseOverlayEvent(event []byte) overlayEvent {
 			parsed.data = append(parsed.data, '\n')
 		}
 		parsed.data = append(parsed.data, value...)
-		parsed.dataBytes += len(line)
 	}
 	return parsed
 }
@@ -168,28 +166,20 @@ func (s *overlayStream) transformEvent(event []byte) ([]byte, error) {
 	if !parsed.message() {
 		return event, nil
 	}
-	// All original non-data fields (including event IDs and comments) remain,
-	// plus one compact replacement data field with its actual SSE framing.
+	// All original non-data fields (including event IDs and comments) remain.
 	eol := []byte{'\n'}
 	if bytes.HasSuffix(parsed.lines[parsed.firstData], []byte{'\r', '\n'}) {
 		eol = []byte{'\r', '\n'}
 	} else if bytes.HasSuffix(parsed.lines[parsed.firstData], []byte{'\r'}) {
 		eol = []byte{'\r'}
 	}
-	framing := len(event) - parsed.dataBytes + len("data: ") + len(eol)
-	if s.skipLF {
-		framing++
-	}
-	transformed, matched := s.overlay.transform(parsed.data, framing)
+	transformed, matched := s.overlay.transform(parsed.data)
 	if !matched {
 		return event, nil
 	}
 	s.done = true
 	if bytes.Equal(parsed.data, transformed) {
 		return event, nil
-	}
-	if s.overlay.method == "resources/read" && len(transformed)+framing > overlayResponseBytes {
-		return nil, fmt.Errorf("native MCP Apps resource response framing exceeds limit")
 	}
 	var out bytes.Buffer
 	for i, line := range parsed.lines {

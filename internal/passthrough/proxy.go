@@ -64,6 +64,10 @@ func (p *Proxy) Forward(w http.ResponseWriter, req *http.Request, app manifest.A
 			overlay.rejectRequest(w)
 			return
 		}
+		if overlay != nil && overlay.method == "resources/read" {
+			overlay.serveResource(w)
+			return
+		}
 	}
 	proxy := &httputil.ReverseProxy{
 		Transport:     p.transport,

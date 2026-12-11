@@ -252,7 +252,14 @@ func TestInstalledNativeWithdrawalCancelsHTTPStreamAndFencesStaleDiscovery(t *te
 		close(upstreamDone)
 	}))
 	defer upstream.Close()
-	app := manifest.App{Name: "stream", Mode: "native", UpstreamMCPURL: upstream.URL, UpstreamCredentialEnv: "token"}
+	app := manifest.App{
+		Name: "stream", Mode: "native", UpstreamMCPURL: upstream.URL, UpstreamCredentialEnv: "token",
+		MCPApps: &manifest.MCPApps{SchemaVersion: 1, Resources: []manifest.MCPAppResource{{
+			ID: "view", URI: "ui://stream/view", MIMEType: manifest.MCPAppMIMEType,
+			AssetKey: "mcp-app-view.html", Tools: []string{"read"},
+		}}},
+		Assets: map[string]string{"mcp-app-view.html": "<!DOCTYPE html><html>static UI</html>"},
+	}
 	cm, err := discovery.BuildConfigMap("apps", "stream-mcp2rest", app)
 	if err != nil {
 		t.Fatal(err)
@@ -302,6 +309,26 @@ func TestInstalledNativeWithdrawalCancelsHTTPStreamAndFencesStaleDiscovery(t *te
 	}
 	gateway := httptest.NewServer(handler)
 	defer gateway.Close()
+	const localRead = `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"ui://stream/view"}}`
+	for _, tt := range []struct {
+		key    string
+		status int
+	}{
+		{"", http.StatusUnauthorized},
+		{"unknown-key", http.StatusUnauthorized},
+		{key, http.StatusOK},
+	} {
+		request := httptest.NewRequest(http.MethodPost, "/stream/mcp", strings.NewReader(localRead))
+		request.Header.Set("Authorization", "Bearer "+tt.key)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, request)
+		if rec.Code != tt.status || calls.Load() != 0 {
+			t.Fatalf("local UI admission: status=%d, upstream calls=%d", rec.Code, calls.Load())
+		}
+		if tt.status == http.StatusOK && !strings.Contains(rec.Body.String(), "static UI") {
+			t.Fatalf("local UI missing: %s", rec.Body.String())
+		}
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, gateway.URL+"/stream/mcp", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -338,7 +365,7 @@ func TestInstalledNativeWithdrawalCancelsHTTPStreamAndFencesStaleDiscovery(t *te
 		t.Fatal(err)
 	}
 	late := httptest.NewRecorder()
-	lateRequest := httptest.NewRequest(http.MethodGet, "/stream/mcp", nil).WithContext(ctx)
+	lateRequest := httptest.NewRequest(http.MethodPost, "/stream/mcp", strings.NewReader(localRead)).WithContext(ctx)
 	lateRequest.Header.Set("Authorization", "Bearer "+key)
 	handler.ServeHTTP(late, lateRequest)
 	if late.Code == http.StatusOK || calls.Load() != 1 {

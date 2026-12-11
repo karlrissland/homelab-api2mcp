@@ -21,8 +21,7 @@ const (
 	RequestIDBytes = 256
 	// EncodedRequestIDBytes reserves worst-case JSON escaping and string quotes.
 	EncodedRequestIDBytes = 6*RequestIDBytes + 2
-	// SSEFramingBytes conservatively reserves ordinary SSE framing. Native
-	// forwarding must also check its actual preserved upstream framing at runtime.
+	// SSEFramingBytes conservatively reserves ordinary SSE framing.
 	SSEFramingBytes = 256
 	// MCPAppMIMEType identifies HTML resources implementing the MCP Apps profile.
 	MCPAppMIMEType = "text/html;profile=mcp-app"

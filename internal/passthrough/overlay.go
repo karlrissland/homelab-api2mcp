@@ -185,6 +185,29 @@ func (o *nativeOverlay) failure() []byte {
 	})
 }
 
+func (o *nativeOverlay) serveResource(w http.ResponseWriter) {
+	resource, found := o.resource()
+	var data []byte
+	if !found || o.app.ValidateMCPApps(o.app.Assets) != nil {
+		data = o.failure()
+	} else {
+		data = encode(map[string]any{
+			"jsonrpc": "2.0", "id": o.id,
+			"result": map[string]any{"contents": []any{map[string]string{
+				"uri": resource.URI, "mimeType": resource.MIMEType, "text": o.app.Assets[resource.AssetKey],
+			}}},
+		})
+		if len(data) > overlayResponseBytes {
+			data = o.failure()
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if _, err := w.Write(data); err != nil {
+		o.proxy.logger.Error("native MCP Apps resource response failed", "app", o.app.Name)
+	}
+}
+
 func (o *nativeOverlay) modifyResponse(resp *http.Response) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || resp.StatusCode == http.StatusNoContent || resp.Body == nil {
 		return nil
@@ -223,7 +246,7 @@ func (o *nativeOverlay) modifyResponse(resp *http.Response) error {
 			return fmt.Errorf("native MCP Apps response exceeds inspection limit")
 		}
 		original := data
-		data, _ = o.transform(data, 0)
+		data, _ = o.transform(data)
 		resp.Body = io.NopCloser(bytes.NewReader(data))
 		if !bytes.Equal(original, data) {
 			resp.ContentLength = int64(len(data))
@@ -234,8 +257,8 @@ func (o *nativeOverlay) modifyResponse(resp *http.Response) error {
 }
 
 // transform only touches a response to this POST's request, never upstream
-// requests, notifications, valid errors unrelated to a local read, or tool results.
-func (o *nativeOverlay) transform(data []byte, framingBytes int) ([]byte, bool) {
+// requests, notifications, valid errors, or tool results.
+func (o *nativeOverlay) transform(data []byte) ([]byte, bool) {
 	message, ok := object(data)
 	if !ok || !sameOverlayID(o.id, message["id"]) {
 		return data, false
@@ -246,31 +269,8 @@ func (o *nativeOverlay) transform(data []byte, framingBytes int) ([]byte, bool) 
 	if !validOverlayEnvelope(message) {
 		return o.failure(), true
 	}
-	if rpcError, hasError := message["error"]; hasError {
-		detail, _ := overlayRPCError(rpcError)
-		if o.method != "resources/read" {
-			return data, true
-		}
-		if string(detail["code"]) != "-32002" && string(detail["code"]) != "-32601" {
-			return data, true
-		}
-		resource, found := o.resource()
-		asset, available := o.app.Assets[resource.AssetKey]
-		if !found || !available || !o.validResource(resource) {
-			return o.failure(), true
-		}
-		// A local result has exactly one content item and no upstream error
-		// metadata, which may contain diagnostics from the failed lookup.
-		result := encode(map[string]any{
-			"jsonrpc": "2.0", "id": o.id,
-			"result": map[string]any{"contents": []any{map[string]any{
-				"uri": resource.URI, "mimeType": overlayMIMEType, "text": asset,
-			}}},
-		})
-		if len(result)+framingBytes > overlayResponseBytes {
-			return o.failure(), true
-		}
-		return result, true
+	if _, hasError := message["error"]; hasError {
+		return data, true
 	}
 	result, ok := object(message["result"])
 	if !ok {
@@ -300,9 +300,6 @@ func (o *nativeOverlay) transform(data []byte, framingBytes int) ([]byte, bool) 
 		if !o.tools(result) {
 			return o.failure(), true
 		}
-	case "resources/read":
-		// Even an unlisted upstream resource owns its URI.
-		return o.failure(), true
 	default:
 		return data, false
 	}

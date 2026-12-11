@@ -201,10 +201,16 @@ remain available. Native discovery validates paginated targets with bounded
 upstream reads using the same session and server-owned credentials; it does not
 execute tools or change the advertised upstream page/cursor.
 
-For a configured `resources/read`, the original request reaches upstream
-first. Only resource-not-found (`-32002`) or method-not-found (`-32601`)
-permits local HTML. An upstream success is a URI collision; authentication,
-other protocol errors and non-success HTTP responses are not hidden by HTML.
+Each configured `ui://<registration>/<resource-id>` URI is reserved for the
+gateway-owned static asset. A matching `resources/read` returns the cached HTML
+directly as a JSON MCP resource response after gateway authentication,
+registration admission and configured credential-readiness checks. No upstream
+request, missing-resource error classification or Liquid render is needed for
+that read. Duplicate local URIs/tool mappings and URIs outside the registration's
+namespace reject at registration; producers must not assign these reserved URIs
+to upstream-owned resources. There is no upstream resource-ownership probe.
+Other resource reads, tool execution, upstream failures and session operations
+remain upstream-owned and are forwarded unchanged.
 `resources/list` stays upstream-owned and is not required for local reads.
 
 Native POST bodies above 1 MiB and batch requests remain opaque and receive no
@@ -212,7 +218,7 @@ augmentation. Unsupported IDs on inspected overlay requests fail explicitly;
 arbitrary calls remain opaque. Relevant JSON responses and
 pre-correlation SSE events have a 1 MiB inspection bound; oversized or
 unsupported-encoding responses fail forwarding rather than being silently
-truncated. Local resource SSE events include envelope, actual ID and framing
+truncated. Local JSON resource responses include the envelope and actual ID
 in the 262144-byte response budget.
 
 ## Withdrawal
@@ -280,10 +286,12 @@ table/text fallback remains.
 
 An unconfigured native registration remains transparent. Configured native
 overlays preserve unrelated metadata, capabilities, result envelopes, sessions
-and JSON/SSE behavior. Existing upstream UI associations are retained; local
-resource URI collisions are errors, never silently overwritten. A local URI's upstream
-resource-not-found/method-not-found response can establish absence; upstream
-authorization/transport/other errors must not be turned into local HTML.
+and JSON/SSE behavior. Existing upstream UI associations are retained. Configured
+local resource URIs are explicitly gateway-owned and served directly, not
+fallbacks inferred from upstream errors. Configuration collisions reject before
+publication; the reserved local URIs must not also identify upstream resources.
+Reads outside those exact configured URIs remain opaque, including upstream
+authorization/transport/other errors.
 
 This contract does not authorize credential changes, live rollout, helper
 actuation or a new Hub display kind. Joint acceptance still needs selected
